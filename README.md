@@ -1,4 +1,4 @@
-# obs-loving-spies
+# Schnusky Loving Spies for OBS
 
 *Gun-barrel intro, blood drip and silhouette titles for OBS.*
 
