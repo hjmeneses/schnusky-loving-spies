@@ -103,6 +103,27 @@ uniform float4 metal_color<
     string label = "Metal color";
 > = {0.62, 0.64, 0.68, 1.0};
 
+uniform int finish<
+    string label = "Metal finish";
+    string widget_type = "select";
+    int    option_0_value = 0; string option_0_label = "Polished";
+    int    option_1_value = 1; string option_1_label = "Brushed lengthwise (follows the grooves)";
+    int    option_2_value = 2; string option_2_label = "Brushed in circles (lathe)";
+> = 1;
+
+// How visible the scratches are: 0.2 barely shows, 0.5 brushed steel, 1 heavily scratched.
+uniform float brush_amount<
+    string label = "Brushing strength (0 = polished)";
+    string widget_type = "slider";
+    float minimum = 0.0; float maximum = 1.0; float step = 0.01;
+> = 0.5;
+
+uniform float brush_width<
+    string label = "Scratch width (px)";
+    string widget_type = "slider";
+    float minimum = 2.0; float maximum = 10.0; float step = 0.1;
+> = 3.0;
+
 uniform float wobble<
     string label = "Sway (px)";
     string widget_type = "slider";
@@ -364,6 +385,46 @@ float3 blendBlood(float3 b, float3 s, int mode)
 // How close the highlight gets to white (0 = same color as the metal, 1 = white)
 #define SPEC_WHITE  0.6
 
+// Noise of one scratch: q.x counts scratches (repeats every wrap.x) and q.y runs along them (repeats
+// every wrap.y; 0 = no repeat). Each scratch starts somewhere else, so the breaks do not line up.
+float scratchCell(float i, float y, float2 wrap)
+{
+    if (wrap.x > 0.0) i -= wrap.x * floor(i / wrap.x);
+    float l = y + 31.0 * hash11(i * 0.731 + 5.0);
+    float j = floor(l);
+    float f = l - j;
+    float k = j + 1.0;
+    if (wrap.y > 0.0) {
+        j -= wrap.y * floor(j / wrap.y);
+        k -= wrap.y * floor(k / wrap.y);
+    }
+    return lerp(hash21(float2(i, j)), hash21(float2(i, k)), f * f * (3.0 - 2.0 * f));
+}
+
+float scratch(float2 q, float2 wrap)
+{
+    float i = floor(q.x);
+    float f = q.x - i;
+    return lerp(scratchCell(i, q.y, wrap), scratchCell(i + 1.0, q.y, wrap), f * f * (3.0 - 2.0 * f));
+}
+
+// Scratches of even on-screen width at any depth: grad is how much across grows per pixel, and the two
+// nearest powers of 2 are blended (like mipmaps). Without this they crowd and flicker next to the
+// aperture and look fat at the edge. Mean 0, almost always between -1 and 1.
+float brushed(float across, float grad, float along, bool ring)
+{
+    float lod = log2(1.0 / max(grad * brush_width, 1e-6));
+    float k = floor(lod);
+    float f = lod - k;
+    float n0 = exp2(k);
+    float n1 = n0 * 2.0;
+    float2 w0 = ring ? float2(0.0, 5.0) : float2(n0, 0.0);
+    float2 w1 = ring ? float2(0.0, 5.0) : float2(n1, 0.0);
+    float a = scratch(float2(across * n0, along), w0) - 0.5;
+    float b = scratch(float2(across * n1 + (ring ? 0.37 : 0.0), along), w1) - 0.5;
+    return (a * (1.0 - f) + b * f) / sqrt((1.0 - f) * (1.0 - f) + f * f) * 2.2;  // blending lowers the contrast: make up for it
+}
+
 // Inside of the barrel seen from the chamber: spiral grooves, machining rings and light coming
 // in through the aperture (brighter next to it, dark toward the edge of the screen).
 float3 barrelColor(float2 d, float r, float R, float t)
@@ -389,9 +450,41 @@ float3 barrelColor(float2 d, float r, float R, float t)
     float spec_band = smoothstep(0.42 - fw_l, 0.48 + fw_l, g_light)
                     * (1.0 - smoothstep(0.52 - fw_l, 0.58 + fw_l, g_light));
 
+    // Brushed steel: s = fine scratches; wide = the broad ones, which break the highlight into threads
+    float s = 0.0;
+    float wide = 0.0;
+    float amount = saturate(brush_amount);
+    float rr = max(r, 1.0);
+    if (finish == 1) {
+        float turn = ang + rot + twist * (TWIST_DARK * z - TWIST_LOG * lr) / n;
+        float slope = twist * (TWIST_DARK * z + TWIST_LOG) / (n * rr);
+        float grad = length(float2(0.15915494 / rr, slope));
+        s = brushed(turn, grad, lr * 3.0, false);
+        wide = brushed(turn, grad * 0.22, lr * 1.3 + 9.0, false);
+        // Motion blur: scratches the spin moves past in 1/60 s. In fast spins the fine ones melt together
+        // instead of sparkling
+        float sweep = abs(spin) / (360.0 * 60.0 * grad * brush_width);
+        s /= sqrt(1.0 + sweep * sweep);
+        wide /= sqrt(1.0 + sweep * sweep * 0.05);
+        // A scratch spreads the reflection sideways: a wider, frayed band
+        float d_l = (g_light - 0.5 + wide * 0.05 * amount) / 0.085;
+        spec_band = lerp(spec_band, 1.05 * exp(-d_l * d_l) * saturate(0.85 + 0.9 * s * amount), saturate(amount * 1.6));
+    } else if (finish == 2) {
+        s = brushed(lr, 1.0 / rr, (ang + rot) * 5.0, true);
+        wide = brushed(lr, 0.22 / rr, (ang + rot) * 5.0 + 2.5, true);
+        spec_band *= lerp(1.0, saturate(0.55 + 0.5 * s + 0.3 * wide), amount);
+    }
+
     // Fixed scene light: two opposite lobes, like the reflection inside a tube. No rot: the
     // light stays still and the barrel turns under it. Next to the aperture it evens out.
     float tube_lobe = 0.35 + 0.65 * pow(abs(cos((ang + twist * 0.25 * z) * 6.28318531)), 1.5);
+    if (finish == 2) {
+        // Circular scratches: the reflection gathers in fans, as on the bottom of a pot. Each scratch
+        // shifts it a little and the edge of the fan frays
+        float a_l = (ang + twist * 0.25 * z + (wide * 0.022 + s * 0.015) * amount) * 6.28318531;
+        float fan = 0.30 + 1.25 * pow(abs(cos(a_l)), 7.0) + 0.45 * pow(abs(cos(a_l * 2.0 + 0.9)), 12.0);
+        tube_lobe = lerp(tube_lobe, fan, saturate(amount * 1.2));
+    }
     tube_lobe = lerp(tube_lobe, 1.0, z * z * z);
 
     // 3. Composition: the highlight goes over lands and grooves alike
@@ -400,6 +493,8 @@ float3 barrelColor(float2 d, float r, float R, float t)
 
     // Machined-metal texture along the grooves (±4 %)
     float brush = 0.96 + 0.08 * hash11(floor(g_dark * 96.0));
+    if (finish > 0)
+        brush = max(lerp(brush, 1.0, amount) + (0.62 * s + 0.34 * wide) * amount, 0.05);
 
     // Turning rings evenly spaced in depth (closer together at the back) and light falloff
     float rings = 0.5 + 0.5 * cos(z * 56.5486678);   // 9 rings from the edge to the aperture
@@ -409,6 +504,8 @@ float3 barrelColor(float2 d, float r, float R, float t)
     float3 col = metal_color.rgb * (base_metal * tube_lobe * brush)
                + lerp(metal_color.rgb, float3(1.0, 1.0, 1.0), SPEC_WHITE) * light_curve;
     col *= ring_shade * fall;
+    if (finish > 0)
+        col *= 1.0 + 0.5 * amount;                   // matte: returns light in every direction
 
     // Dither: avoids banding in dark gradients (8 bits + stream compression)
     col += (hash11(dot(floor(d), float2(1.0, 157.0))) - 0.5) / 255.0;

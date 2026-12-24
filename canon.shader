@@ -103,6 +103,27 @@ uniform float4 metal_color<
     string label = "Color del metal";
 > = {0.62, 0.64, 0.68, 1.0};
 
+uniform int finish<
+    string label = "Acabado del metal";
+    string widget_type = "select";
+    int    option_0_value = 0; string option_0_label = "Pulido";
+    int    option_1_value = 1; string option_1_label = "Cepillado a lo largo (sigue las estrias)";
+    int    option_2_value = 2; string option_2_label = "Cepillado circular (torno)";
+> = 1;
+
+// Qué tan marcadas se ven las rayas: 0.2 apenas se nota, 0.5 acero cepillado, 1 muy rayado.
+uniform float brush_amount<
+    string label = "Fuerza del cepillado (0 = pulido)";
+    string widget_type = "slider";
+    float minimum = 0.0; float maximum = 1.0; float step = 0.01;
+> = 0.5;
+
+uniform float brush_width<
+    string label = "Grosor de las rayas (px)";
+    string widget_type = "slider";
+    float minimum = 2.0; float maximum = 10.0; float step = 0.1;
+> = 3.0;
+
 uniform float wobble<
     string label = "Bamboleo (px)";
     string widget_type = "slider";
@@ -363,6 +384,46 @@ float3 blendBlood(float3 b, float3 s, int mode)
 // Qué tanto se acerca el reflejo al blanco (0 = mismo color que el metal, 1 = blanco)
 #define SPEC_WHITE  0.6
 
+// Ruido de una raya: q.x cuenta rayas (se repite cada wrap.x) y q.y avanza a lo largo (se repite
+// cada wrap.y; 0 = sin repetir). Cada raya empieza en otro lugar, para que los cortes no se alineen.
+float scratchCell(float i, float y, float2 wrap)
+{
+    if (wrap.x > 0.0) i -= wrap.x * floor(i / wrap.x);
+    float l = y + 31.0 * hash11(i * 0.731 + 5.0);
+    float j = floor(l);
+    float f = l - j;
+    float k = j + 1.0;
+    if (wrap.y > 0.0) {
+        j -= wrap.y * floor(j / wrap.y);
+        k -= wrap.y * floor(k / wrap.y);
+    }
+    return lerp(hash21(float2(i, j)), hash21(float2(i, k)), f * f * (3.0 - 2.0 * f));
+}
+
+float scratch(float2 q, float2 wrap)
+{
+    float i = floor(q.x);
+    float f = q.x - i;
+    return lerp(scratchCell(i, q.y, wrap), scratchCell(i + 1.0, q.y, wrap), f * f * (3.0 - 2.0 * f));
+}
+
+// Rayas de grosor parejo en pantalla a cualquier profundidad: grad es cuánto crece across por píxel,
+// y se mezclan las dos potencias de 2 más cercanas (como los mipmaps). Sin esto, junto a la boca se
+// amontonan y parpadean, y en la orilla se ven gordas. Media 0, casi siempre entre -1 y 1.
+float brushed(float across, float grad, float along, bool ring)
+{
+    float lod = log2(1.0 / max(grad * brush_width, 1e-6));
+    float k = floor(lod);
+    float f = lod - k;
+    float n0 = exp2(k);
+    float n1 = n0 * 2.0;
+    float2 w0 = ring ? float2(0.0, 5.0) : float2(n0, 0.0);
+    float2 w1 = ring ? float2(0.0, 5.0) : float2(n1, 0.0);
+    float a = scratch(float2(across * n0, along), w0) - 0.5;
+    float b = scratch(float2(across * n1 + (ring ? 0.37 : 0.0), along), w1) - 0.5;
+    return (a * (1.0 - f) + b * f) / sqrt((1.0 - f) * (1.0 - f) + f * f) * 2.2;  // mezclar baja el contraste: se compensa
+}
+
 // Interior del cañón visto desde la recámara: estrías en espiral, anillos de maquinado y luz
 // que entra por la boca (más claro junto a ella, oscuro hacia la orilla de la pantalla).
 float3 barrelColor(float2 d, float r, float R, float t)
@@ -388,9 +449,41 @@ float3 barrelColor(float2 d, float r, float R, float t)
     float spec_band = smoothstep(0.42 - fw_l, 0.48 + fw_l, g_light)
                     * (1.0 - smoothstep(0.52 - fw_l, 0.58 + fw_l, g_light));
 
+    // Acero cepillado: s = rayas finas; wide = las anchas, que rompen el brillo en hilos
+    float s = 0.0;
+    float wide = 0.0;
+    float amount = saturate(brush_amount);
+    float rr = max(r, 1.0);
+    if (finish == 1) {
+        float turn = ang + rot + twist * (TWIST_DARK * z - TWIST_LOG * lr) / n;
+        float slope = twist * (TWIST_DARK * z + TWIST_LOG) / (n * rr);
+        float grad = length(float2(0.15915494 / rr, slope));
+        s = brushed(turn, grad, lr * 3.0, false);
+        wide = brushed(turn, grad * 0.22, lr * 1.3 + 9.0, false);
+        // Desenfoque de movimiento: rayas que avanza el giro en 1/60 s. Con giros rápidos las finas se
+        // funden en lugar de centellear
+        float sweep = abs(spin) / (360.0 * 60.0 * grad * brush_width);
+        s /= sqrt(1.0 + sweep * sweep);
+        wide /= sqrt(1.0 + sweep * sweep * 0.05);
+        // Una raya reparte el reflejo hacia los lados: banda más ancha, deshilachada
+        float d_l = (g_light - 0.5 + wide * 0.05 * amount) / 0.085;
+        spec_band = lerp(spec_band, 1.05 * exp(-d_l * d_l) * saturate(0.85 + 0.9 * s * amount), saturate(amount * 1.6));
+    } else if (finish == 2) {
+        s = brushed(lr, 1.0 / rr, (ang + rot) * 5.0, true);
+        wide = brushed(lr, 0.22 / rr, (ang + rot) * 5.0 + 2.5, true);
+        spec_band *= lerp(1.0, saturate(0.55 + 0.5 * s + 0.3 * wide), amount);
+    }
+
     // Luz fija de la escena: dos lóbulos opuestos, como el reflejo dentro de un tubo. No lleva
     // rot: la luz se queda quieta y el cañón gira debajo. Junto a la boca se vuelve pareja.
     float tube_lobe = 0.35 + 0.65 * pow(abs(cos((ang + twist * 0.25 * z) * 6.28318531)), 1.5);
+    if (finish == 2) {
+        // Rayas en círculo: el reflejo se junta en abanicos, como en el fondo de una olla. Cada raya
+        // lo corre un poco y la orilla del abanico queda deshilachada
+        float a_l = (ang + twist * 0.25 * z + (wide * 0.022 + s * 0.015) * amount) * 6.28318531;
+        float fan = 0.30 + 1.25 * pow(abs(cos(a_l)), 7.0) + 0.45 * pow(abs(cos(a_l * 2.0 + 0.9)), 12.0);
+        tube_lobe = lerp(tube_lobe, fan, saturate(amount * 1.2));
+    }
     tube_lobe = lerp(tube_lobe, 1.0, z * z * z);
 
     // 3. Composición: el reflejo pasa por encima de mesetas y ranuras por igual
@@ -399,6 +492,8 @@ float3 barrelColor(float2 d, float r, float R, float t)
 
     // Textura de metal maquinado a lo largo de las estrías (±4 %)
     float brush = 0.96 + 0.08 * hash11(floor(g_dark * 96.0));
+    if (finish > 0)
+        brush = max(lerp(brush, 1.0, amount) + (0.62 * s + 0.34 * wide) * amount, 0.05);
 
     // Anillos de torneado parejos en profundidad (más juntos al fondo) y caída de luz
     float rings = 0.5 + 0.5 * cos(z * 56.5486678);   // 9 anillos de la orilla a la boca
@@ -408,6 +503,8 @@ float3 barrelColor(float2 d, float r, float R, float t)
     float3 col = metal_color.rgb * (base_metal * tube_lobe * brush)
                + lerp(metal_color.rgb, float3(1.0, 1.0, 1.0), SPEC_WHITE) * light_curve;
     col *= ring_shade * fall;
+    if (finish > 0)
+        col *= 1.0 + 0.5 * amount;                   // mate: devuelve luz hacia todos lados
 
     // Dither: evita escalones en los degradados oscuros (8 bits + compresión del stream)
     col += (hash11(dot(floor(d), float2(1.0, 157.0))) - 0.5) / 255.0;
